@@ -1,16 +1,23 @@
 # config_local.yaml — Managed by Ansible (role: warehouse-pg-wem). Add values to override.
 # WEM 이 배포한 config.yaml 은 그대로 두고 이 파일로 덮어쓴다 (acp-host-agent 를 재시작해도 유지).
 # edb-otelcol.conf 의 OTELCOL_OPTIONS 에 --config {{ otelcol_local_config }} 로 추가되어 있다.
-# Host: {{ inventory_hostname }}  Role: {{ whpg_role }}  sqlquery: {{ _otel_sqlquery_effective }}
+# Host: {{ inventory_hostname }}  Role: {{ whpg_role }}  sqlquery: {{ _otel_sqlquery_effective }}  receiver: {{ _otel_sql_id }}
+{% set _interval = otelcol_sqlquery_collection_interval
+                   or (_otel_coord_sql.collection_interval | default(''))
+                   or otelcol_sqlquery_collection_interval_default %}
 
 receivers:
 {% if _otel_sqlquery_effective == 'add' %}
 
   # coordinator failover 대비: coordinator 대신 standby 에서 DB 메트릭 수집 ({{ 'VIP' if wem_use_vip | bool else 'coordinator IP' }})
-  sqlquery/whpg:
+  #   접속 주소 / 계정 외의 값은 coordinator 의 config.yaml 에 있는 {{ _otel_sql_id }} 를 따른다
+  {{ _otel_sql_id }}:
+{% for k, v in (_otel_coord_sql | dictsort) if k not in ['driver', 'datasource', 'queries', 'collection_interval'] %}
+    {{ k }}: {{ v | to_json }}
+{% endfor %}
     driver: postgres
     datasource: {{ ("host=" ~ otelcol_sqlquery_host ~ " port=" ~ wem_whpg_port ~ " user=" ~ wem_whpg_user ~ " dbname=" ~ wem_whpg_database ~ " sslmode=" ~ otelcol_sqlquery_sslmode ~ " password='" ~ (wem_whpg_password | replace("\\", "\\\\") | replace("'", "\\'")) ~ "'") | to_json }}
-    collection_interval: {{ otelcol_sqlquery_collection_interval }}
+    collection_interval: {{ _interval }}
     queries: ${file:{{ otelcol_whpg_queries_file }}}
 {% endif %}
 
@@ -22,5 +29,5 @@ receivers:
 service:
   pipelines:
     metrics:
-      receivers: [{{ 'host_metrics, sqlquery/whpg' if _otel_sqlquery_effective == 'add' else 'host_metrics' }}]
+      receivers: [{{ (_otel_metrics_base + ([_otel_sql_id] if _otel_sqlquery_effective == 'add' else [])) | join(', ') }}]
 {% endif %}

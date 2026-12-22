@@ -7,6 +7,7 @@
 #   _wem_conf_group : wem_unix_group 을 지정했으면 그 값, 아니면 wem 서비스의 Group, 없으면 wem_unix_group_default
 #   wem_join_secret_value : 아직 없고 _wem_facts_read_secret 이 true 면 _wem_conf_path 에서 읽는다
 #                     (-t agent / -t upgrade 처럼 06-wem 을 건너뛰고 실행할 때 사용)
+#                     _wem_facts_reload=true 면 이미 있어도 다시 읽는다 (upgrade.yml: WEM rpm 업그레이드 뒤)
 - name: Read wem service config path and group
   ansible.builtin.shell:
     cmd: |
@@ -41,7 +42,7 @@
   when:
     - inventory_hostname == wem_host
     - _wem_facts_read_secret | default(true) | bool
-    - wem_join_secret_value is not defined
+    - (wem_join_secret_value is not defined) or (_wem_facts_reload | default(false) | bool)
 
 # wem.conf.j2 는 WEM_AGENT_JOIN_SECRET='값' 처럼 따옴표로 쓴다. 따옴표는 빼고 값만 쓴다
 - name: Keep WEM_AGENT_JOIN_SECRET as a fact

@@ -11,7 +11,8 @@ Ansible 코드입니다. WHPG 자체의 설치와 HA 구성은 다루지 않습�
 1, 2 는 `ansible-playbook playbooks/wem_deploy.yml` 로, 3 은 `-t upgrade` 를 붙인 `ansible-playbook playbooks/wem_deploy.yml -t upgrade` 로 실행합니다.
 태그 없이 `wem_deploy.yml` 을 실행하면 설치된 버전과 관계없이 기존 WEM 을 삭제한 뒤 새로 설치하므로, 이미 V1.4 이상이 설치되어 있으면 반드시 `-t upgrade` 로 실행합니다.
 
-> 기준 환경: Rocky Linux 9, WHPG 7.6, WEM 1.4.0, Host Agent 1.1.0, otelcol 0.158.0, ansible-core 2.14 이상
+> 기준 환경: Rocky Linux 9, WHPG 7.6, WEM 1.7.0, Host Agent 1.3.0, otelcol 0.166.0, live query plan 1.1.0, ansible-core 2.14 이상
+> 신규 설치 버전은 `wem14_package`(기본 `whpg-enterprise-manager-1.7.0`). 1.6 → 1.7 업그레이드는 `-t upgrade` 로 확인함(3-2절)
 > 전제: WHPG 가 설치되어 동작 중이고, 모든 노드에 WEM 1.4 패키지를 받을 수 있는 yum/dnf repo 가 **이미 구성**되어 있어야 합니다(2-3절).
 
 ## 0. 한눈에 보기
@@ -165,7 +166,7 @@ ansible -i inventory.yml all -m ping
 
 | 노드 | 패키지 |
 |---|---|
-| WEM host (standby, 없으면 coordinator) | `whpg-enterprise-manager-1.4.0`, `edb-clickhouse-server`, `edb-clickhouse-client` (`edb-clickhouse-common-static` 의존) |
+| WEM host (standby, 없으면 coordinator) | `whpg-enterprise-manager-1.7.0`, `edb-clickhouse-server`, `edb-clickhouse-client` (`edb-clickhouse-common-static` 의존) |
 | 전 노드 | `edb-acp-host-agent`, `edb-otelcol` |
 | (WEM 1.6 이상일 때) 전 노드 | `edb-whpg7-live-query-plan` (3-4절) |
 | (`wem_state_install=true` 일 때) WEM host | `postgresql-server`, `postgresql-contrib`, `policycoreutils-python-utils` |
@@ -252,11 +253,15 @@ ansible-playbook playbooks/wem_deploy.yml -t upgrade           # 확인 후 업�
 
 `-t upgrade` 를 지정할 때만 실행됩니다(`never` tag). 일반 설치 실행(tag 없음)에는 포함되지 않습니다.
 
-1. 각 노드에서 repo 메타데이터를 새로 받고, 패키지별 설치 버전과 repo 최신 버전, 업그레이드 대상 여부를 출력
-2. WEM host: ClickHouse(`edb-clickhouse-server`, `edb-clickhouse-client`) → WEM(`whpg-enterprise-manager`) 순으로 업그레이드하고, 올라간 서비스만 재시작
-3. 모든 노드: `edb-acp-host-agent`, `edb-otelcol` 업그레이드 후, 올라간 노드만 한 대씩 `acp-host-agent`, `edb-otelcol` 재시작
-4. 업그레이드 후 버전 출력
-5. 마지막 `Summary` 에 모든 노드의 업그레이드 대상(`--check`) 또는 업그레이드한 패키지를 모아서 출력. 대상이 없으면 `없음`
+1. 각 노드에서 repo 메타데이터를 새로 받고, 패키지별 설치 버전과 repo 최신 버전, 업그레이드 대상을 출력.
+   업그레이드 대상은 실제 dnf 트랜잭션(`dnf upgrade --assumeno`)으로 정하므로 repo priority 와 의존성이 반영됩니다.
+   repo 에 더 높은 버전이 있는데 dnf 가 올리지 않으면 `경고:` 줄이 나옵니다(아래 "repo priority" 참고)
+2. 모든 노드(WEM 1.7 업그레이드 문서의 순서): `edb-acp-host-agent`, `edb-otelcol` 을 **함께** 업그레이드 (Host Agent 1.3.0 은 otelcol 0.166.0 이상 필요).
+   올라간 노드만 한 대씩 `acp-host-agent` 재시작 → 새 `config.yaml` 렌더링 대기(`wem_upgrade_config_render_wait_seconds`) → `edb-otelcol` 재시작
+3. 모든 노드: `08-otelcol-tune` 을 다시 실행해 새 `config.yaml` 과 병합한 `config_local.yaml` 을 validate / 반영하고 otelcol health_check 확인
+4. WEM host: ClickHouse(`edb-clickhouse-server`, `edb-clickhouse-client`) → WEM(`whpg-enterprise-manager`) 순으로 업그레이드하고, 올라간 서비스만 재시작
+5. 업그레이드 후 버전 출력, 이어서 live query plan rpm / extension 업그레이드(3-4절)
+6. 마지막 `Summary` 에 모든 노드의 업그레이드 대상(`--check`) 또는 업그레이드한 패키지를 모아서 출력. 대상이 없으면 `없음`
 
 - 이미 설치된 패키지만 올립니다(새로 설치하지 않음). 대상 목록은 `wem_upgrade_packages_wem_host`, `wem_upgrade_packages_all_hosts` 로 바꿉니다.
 - `wem.conf`, `config.yaml`, `edb-otelcol.conf` 는 rpm 의 `%config(noreplace)` 이고 `config_local.yaml` 은 rpm 소유가 아니므로 설정은 유지됩니다.
@@ -265,6 +270,25 @@ ansible-playbook playbooks/wem_deploy.yml -t upgrade           # 확인 후 업�
 - 업그레이드할 때도 각 노드의 Host Agent 인증서를 지금 WEM 으로 검증하고, 이전 WEM 설치에서 남은 인증서면 백업 후 지우고 다시 등록합니다(`host_agent_reset_stale_state`). `--check` 의 `Summary` 에 대상 노드가 나옵니다.
 - **repo 의 최신 버전으로 올라가므로 마이너 버전이 바뀔 수 있습니다** (예: WEM 1.4.0 → 1.5.0). 먼저 `--check` 로 대상 버전을 확인합니다.
 - 업그레이드한 뒤에도 일반 설치 실행은 WEM 을 `wem14_package` 의 고정 버전으로 내리지 않습니다(설치된 버전이 같거나 높으면 설치 건너뜀).
+- **repo priority**: priority 가 높은 로컬 repo(예: `whpg-local`, `priority=1`)에 옛 버전이나 RC 가 있으면 dnf 는 다른 repo 의 새 버전을 무시합니다.
+  `-e '{"wem_upgrade_disablerepo": ["whpg-local"]}'` 로 그 repo 를 빼고 실행합니다.
+  staging repo 가 켜져 있으면 RC 빌드(예: `0.166.0-1edb1_rc1`)가 rpm 버전 비교에서 GA(`0.166.0-1edb1`)보다 높게 잡힙니다.
+  GA 를 쓰려면 `wem_upgrade_package_versions` 로 버전을 고정합니다. 예 (`-e @upgrade-1.7.yml`):
+
+  ```yaml
+  wem_upgrade_disablerepo: ["whpg-local"]
+  wem_upgrade_package_versions:
+    edb-acp-host-agent: "1.3.0-1.el9"
+    edb-otelcol: "0.166.0-1edb1.el9"
+    whpg-enterprise-manager: "1.7.0-1.el9"
+    edb-whpg7-live-query-plan: "1.1.0-1.el9"
+  ```
+- **WEM 1.7 (Host Agent 1.3.0 / otelcol 0.166)**: component 이름이 바뀝니다(`sqlquery` → `sql_query`, gateway exporter 는 `otlp_grpc/gateway`).
+  옛 `config.yaml` 은 0.166 에서 기동하지 않으므로 agent 와 otelcol 을 함께 올리고 agent 가 다시 렌더링한 뒤 otelcol 을 재시작합니다.
+  `config_local.yaml` 은 설치된 otelcol 이 아는 이름과 WEM 이 배포한 metrics receiver 목록으로 다시 만듭니다(6-6절).
+- WEM 1.7 의 otelcol 은 48시간보다 오래된 WHPG 로그 파일을 건너뜁니다. `log_rotation_age` 가 24시간을 넘으면 09 단계가 경고합니다
+  (WEM UI: Management > Settings > Runtime Settings > OpenTelemetry Collector > Skip Log Files Older Than 을 2배 이상으로).
+- WEM 1.7 의 `cluster_identity` 는 Cluster Name 대신 Cluster ID 를 씁니다. `cluster_identity` 로 거르는 사용자 쿼리 / 대시보드는 확인합니다.
 - **업그레이드로 WEM 이 1.6 이상이 되면 이어서 live query plan 을 구성하며, 이때 WHPG 클러스터가 재시작될 수 있습니다**(3-4절). `--check` 출력에서 `WHPG 클러스터 재시작 예정` 이 나오는지 먼저 확인합니다.
 
 ### 3-3. WEM 1.4 삭제
@@ -295,12 +319,17 @@ ansible-playbook playbooks/wem_deploy.yml -t liveplan --check   # 무엇이 바�
 ansible-playbook playbooks/wem_deploy.yml -t liveplan           # 이 단계만 실행
 ```
 
-1. 모든 노드에 `edb-whpg7-live-query-plan` rpm 설치
+1. 모든 노드에 `edb-whpg7-live-query-plan` rpm 설치 (`-t upgrade` 이면 repo 최신 / `wem_upgrade_package_versions` 의 버전으로 업그레이드, `wem_live_query_plan_upgrade`)
 2. coordinator 에서 `gp_segment_configuration` 의 모든 호스트에 `whpg_live_query_plan.so` 가 있는지 확인 (하나라도 없으면 설정을 바꾸지 않고 중단. `--limit` 로 일부만 실행한 경우 등)
 3. `gpconfig` 로 `shared_preload_libraries` 끝에 `whpg_live_query_plan` 추가 (기존 값 유지), `gp_enable_query_metrics = on`
    `shared_preload_libraries` 값이 instance 마다 다르면 덮어쓰지 않고 중단합니다.
-4. 실행 중인 값에 아직 반영되지 않았으면 **WHPG 클러스터 재시작** (`gpstop -a -r -M fast`, `live_query_plan_restart_mode`). 실행 중인 트랜잭션은 롤백되고 세션은 끊깁니다
-5. `wem_live_query_plan_databases`(기본 `wem_whpg_database`)에 `CREATE EXTENSION IF NOT EXISTS whpg_live_query_plan`
+3-1. WEM 1.7 이상, extension 1.1.0 이상, `wem_plan_history: true` 이면 Plan History 용 GUC 설정 (`gpconfig --skipvalidation`):
+   `whpg_live_query_plan.otlp_endpoint`(`http://127.0.0.1:4319`, coordinator / standby 의 로컬 otelcol `otlp/whpg-lqp`),
+   `export_min_duration`(`live_query_plan_export_min_duration` ms 이상 걸린 문장만 저장), `sample_database`.
+   WEM UI 의 Plan History 설정도 켜져 있어야 합니다.
+4. 실행 중인 값에 아직 반영되지 않았거나 rpm 이 바뀌었거나(새 라이브러리), `otlp_endpoint` 를 처음 켜면 **WHPG 클러스터 재시작** (`gpstop -a -r -M fast`, `live_query_plan_restart_mode`). 실행 중인 트랜잭션은 롤백되고 세션은 끊깁니다
+5. `wem_live_query_plan_databases`(기본 `wem_whpg_database` + `live_query_plan_sample_database`)에 `CREATE EXTENSION`.
+   이미 있고 rpm 의 버전보다 낮으면 `ALTER EXTENSION whpg_live_query_plan UPDATE` (1.1 은 함수와 `whpg_live_query_plan_view` 를 다시 만들므로 이것에 의존하는 view 가 있으면 실패)
 6. `shared_preload_libraries`, `gp_enable_query_metrics`, extension 버전 출력
 
 이미 모두 반영되어 있으면 재시작하지 않습니다. 이 단계를 끄려면 `-e wem_live_query_plan=false` 로 실행합니다.
@@ -421,9 +450,9 @@ ansible-playbook playbooks/wem_deploy.yml -e @my_vars.yml
 
 | 변수 | 기본값 | 설명 |
 |---|---|---|
-| `wem14_package` | `whpg-enterprise-manager-1.4.0` | 설치할 WEM 패키지 (버전 고정) |
-| `wem_config_file` | `""` (자동) | WEM 설정 파일 경로. 비우면 `wem` 서비스 unit 의 `EnvironmentFile` 을 쓴다 (WEM 1.4: `/etc/wem/wem.conf`, 1.6 이상: `/etc/edb/wem/wem.conf`). unit 이 없으면 `wem_config_file_default`(`/etc/wem/wem.conf`) |
-| `wem_unix_group` | `""` (자동) | `wem.conf` 의 그룹. 비우면 `wem` 서비스의 `Group` (1.6: `wem`), 없으면 `wem_unix_group_default`(`gpadmin`) |
+| `wem14_package` | `whpg-enterprise-manager-1.7.0` | 설치할 WEM 패키지 (버전 고정. 이름은 호환을 위해 그대로) |
+| `wem_config_file` | `""` (자동) | WEM 설정 파일 경로. 비우면 `wem` 서비스 unit 의 `EnvironmentFile` 을 쓴다 (WEM 1.4: `/etc/wem/wem.conf`, 1.6 이상: `/etc/edb/wem/wem.conf`). unit 이 없으면 `wem_config_file_default`(`/etc/edb/wem/wem.conf`) |
+| `wem_unix_group` | `""` (자동) | `wem.conf` 의 그룹. 비우면 `wem` 서비스의 `Group` (1.6: `wem`), 없으면 `wem_unix_group_default`(`wem`) |
 | `wem_insecure_cookies` | `"1"` | HTTP 로 접속하므로 쿠키 허용. 웹 포털 HTTPS 설정 파라미터는 공식 설정 참조에 없어 구성하지 않음 |
 | `wem_high_load_mode` | `""` | 대규모 환경이면 `"true"` (`HIGH_LOAD_MODE`) |
 | `wem_pool_max_conns` | `"40"` | WEM DB 연결 풀 최대 연결 수 (`WEM_POOL_MAX_CONNS`). `""` 이면 넣지 않음 |
@@ -462,10 +491,13 @@ WEM 이 배포한 `config.yaml` 은 `acp-host-agent` 를 재시작하면 다시 
 - 모든 노드: `file_log` (`start_at: end`, `poll_interval`) 조정
 - coordinator failover 대비 (가이드 "주의 2", `wem_sqlquery_on_standby: true` 이고 standby 가 있을 때):
   - 2-1: coordinator 의 `/etc/edb/otelcol/whpg_db_metrics.yaml` 을 standby 로 복사
-  - 2-2: coordinator 의 `config_local.yaml` 에 `service.pipelines.metrics.receivers: [host_metrics]` 를 넣어 `sqlquery/whpg` 를 제외
-    (WEM 의 `config.yaml` 에 `sqlquery/whpg` 정의는 남지만 파이프라인에서 빠져 수집하지 않음)
-  - 2-3: standby 의 `config_local.yaml` 에 `sqlquery/whpg`(접속 `otelcol_sqlquery_host`, 계정 `wem_whpg_*`, `sslmode=prefer`, 30s)를 추가하고
-    `receivers: [host_metrics, sqlquery/whpg]`
+  - 2-2: coordinator 의 `config_local.yaml` 에 WEM 의 metrics receiver 목록에서 sql receiver 를 뺀 목록을 넣어 제외
+    (WEM 의 `config.yaml` 에 정의는 남지만 파이프라인에서 빠져 수집하지 않음)
+  - 2-3: standby 의 `config_local.yaml` 에 sql receiver(접속 `otelcol_sqlquery_host`, 계정 `wem_whpg_*`, `sslmode=prefer`)를 추가하고
+    standby 의 metrics receiver 목록에 더함. 수집 주기 / `timeout` 등 나머지 값은 coordinator 의 `config.yaml` 정의를 따름
+    (WEM 1.7: Management > Settings 의 Database Metrics Interval / Database Query Timeout)
+  - receiver 이름은 설치된 otelcol 에 맞춤: 0.158 이하 `sqlquery/whpg`, 0.166 이상 `sql_query/whpg`
+- 08 단계 끝에서 otelcol 의 health_check(`otelcol_health_check_url`)가 응답하는지 확인합니다
   - 접속 주소는 기본이 coordinator 실 IP 이고, `wem_use_vip=true` 면 VIP 입니다. coordinator 서버가 내려간 뒤에도 계속 수집하려면 VIP 를 씁니다.
 
 | 변수 | 기본값 | 설명 |
@@ -480,7 +512,8 @@ WEM 이 배포한 `config.yaml` 은 `acp-host-agent` 를 재시작하면 다시 
 | `otelcol_filelog_poll_interval` | `1s` | 로그 수집기의 `poll_interval` (`start_at` 은 `end`) |
 | `otelcol_whpg_queries_file` | `/etc/edb/otelcol/whpg_db_metrics.yaml` | coordinator 에서 standby 로 복사하는 쿼리 정의 (주의 2-1) |
 | `otelcol_sqlquery_host` | `wem_use_vip` 가 true 면 VIP, 아니면 coordinator IP | standby `sqlquery/whpg` 의 접속 주소 |
-| `otelcol_sqlquery_collection_interval` | `30s` | standby `sqlquery/whpg` 수집 주기 |
+| `otelcol_sqlquery_collection_interval` | `""` | standby sql receiver 수집 주기. 비우면 coordinator `config.yaml` 의 값, 그것도 없으면 `otelcol_sqlquery_collection_interval_default`(`30s`) |
+| `otelcol_health_check_url` | `http://127.0.0.1:13133/` | otelcol 정상 기동 확인 주소 (`otelcol_health_check_retries` × 5초) |
 | `otelcol_sqlquery_sslmode` | `prefer` | standby `sqlquery/whpg` 의 `sslmode` (접속 계정은 `wem_whpg_*`) |
 
 적용 결과 확인:
@@ -495,7 +528,10 @@ WEM 이 배포한 `config.yaml` 은 `acp-host-agent` 를 재시작하면 다시 
 | 변수 | 기본값 | 설명 |
 |---|---|---|
 | `wem_upgrade_packages_wem_host` | `whpg-enterprise-manager`, `edb-clickhouse-server`, `edb-clickhouse-client` | WEM host 에서 최신 버전으로 올릴 패키지 |
-| `wem_upgrade_packages_all_hosts` | `edb-acp-host-agent`, `edb-otelcol` | 모든 노드에서 최신 버전으로 올릴 패키지 |
+| `wem_upgrade_packages_all_hosts` | `edb-acp-host-agent`, `edb-otelcol` | 모든 노드에서 최신 버전으로 올릴 패키지 (둘은 함께 올림) |
+| `wem_upgrade_disablerepo` | `[]` | 업그레이드에서 쓰지 않을 repo (예: `["whpg-local"]`) |
+| `wem_upgrade_package_versions` | `{}` | 버전 고정 (`패키지: VERSION-RELEASE`). live query plan rpm 에도 적용 |
+| `wem_upgrade_config_render_wait_seconds` | `180` | agent 재시작 뒤 `config.yaml` 재렌더링을 기다리는 시간(초) |
 
 ### 6-7-1. Live query plan (`09-live-query-plan.yml`)
 
@@ -505,7 +541,12 @@ WEM 이 배포한 `config.yaml` 은 `acp-host-agent` 를 재시작하면 다시 
 | `wem_live_query_plan_min_version` | `"1.6"` | WEM host 의 `whpg-enterprise-manager` 가 이 버전 이상일 때만 수행 |
 | `live_query_plan_package` | `edb-whpg7-live-query-plan` | 모든 노드에 설치할 rpm |
 | `live_query_plan_extension` | `whpg_live_query_plan` | extension 이름이자 `shared_preload_libraries` 에 넣는 라이브러리 이름 |
-| `wem_live_query_plan_databases` | `["{{ wem_whpg_database }}"]` | `CREATE EXTENSION` 할 데이터베이스 (없는 DB 가 있으면 실패) |
+| `live_query_plan_sample_database` | `postgres` | extension 1.1 sampler 가 실행되는 DB (`whpg_live_query_plan.sample_database`) |
+| `wem_live_query_plan_databases` | `wem_whpg_database` + `live_query_plan_sample_database` | `CREATE EXTENSION` / `ALTER EXTENSION ... UPDATE` 할 데이터베이스 (없는 DB 가 있으면 실패) |
+| `wem_live_query_plan_upgrade` | `true` | `-t upgrade` 에서 live query plan rpm 도 올림 (올라가면 WHPG 재시작) |
+| `wem_plan_history` | `true` | WEM 1.7 이상 + extension 1.1 이상이면 Plan History GUC 설정 |
+| `live_query_plan_otlp_endpoint` | `http://127.0.0.1:4319` | `whpg_live_query_plan.otlp_endpoint` (처음 켤 때 재시작) |
+| `live_query_plan_export_min_duration` | `10000` | `whpg_live_query_plan.export_min_duration` (ms, 이 시간 이상 걸린 문장만 저장) |
 | `live_query_plan_restart_mode` | `fast` | 설정 반영을 위한 재시작 방식 (`gpstop -a -r -M <값>`) |
 
 ### 6-8. WEM 1.4 삭제 (`remove-wem14.yml`)
@@ -608,7 +649,7 @@ SHOW TABLES;
 - 비밀번호(`wem_admin_password`, `clickhouse_password`, `wem_whpg_password`, `wem_state_password`)를 운영 환경 값으로 바꿉니다.
 - 운영 환경의 1.2/1.3 설치 경로가 다를 수 있습니다. `cleanup_*` 목록(6-2절)을 확인합니다.
 - WEM 은 standby(없으면 coordinator)에 설치됩니다.
-- 모든 노드에서 `dnf info whpg-enterprise-manager-1.4.0 edb-acp-host-agent edb-otelcol edb-clickhouse-server` 로 패키지를 받을 수 있는지 확인합니다(repo 는 이 Ansible 이 구성하지 않음).
+- 모든 노드에서 `dnf info whpg-enterprise-manager-1.7.0 edb-acp-host-agent edb-otelcol edb-clickhouse-server` 로 패키지를 받을 수 있는지 확인합니다(repo 는 이 Ansible 이 구성하지 않음).
 - DB 메트릭은 기본으로 standby 에서 수집합니다(주의 2). VIP HA 환경이면 `wem_use_vip=true` 로 실행해 failover 후에도 VIP 로 계속 수집하게 합니다.
 - WEM 1.6 이상이면 live query plan 구성을 위해 **WHPG 클러스터를 확인 질문 없이 재시작**합니다(3-4절). 업무 시간에는 `-e wem_live_query_plan=false` 로 실행하거나 먼저 `-t liveplan --check` 로 확인합니다.
 - 확인 질문 없이 삭제가 시작되므로 대상 서버가 맞는지 `ansible all -m ping` 과 `--list-tasks` 로 먼저 봅니다.

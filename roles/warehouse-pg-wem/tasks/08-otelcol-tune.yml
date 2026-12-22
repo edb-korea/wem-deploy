@@ -20,7 +20,7 @@
 - name: Wait until WEM deploys otelcol config (자동 승인 후)
   ansible.builtin.wait_for:
     path: "{{ otelcol_config }}"
-    search_regex: "file_log|filelog|failover|sqlquery|clickhouse"
+    search_regex: "file_log|filelog|failover|sqlquery|sql_query|clickhouse|otlp_grpc/gateway"
     timeout: "{{ agent_approval_wait_seconds }}"
   register: _otel_cfg_wait
   ignore_errors: true
@@ -40,6 +40,30 @@
     - _otel_sqlquery_move | bool
     - inventory_hostname == coordinator_host
     - _otel_cfg_wait is not failed
+
+# standby 에 추가할 sql receiver 는 coordinator 의 정의를 따른다 (이름, WEM 1.7 의 Database Metrics Interval / Query Timeout)
+- name: Read SQL receiver definition from the coordinator config.yaml
+  ansible.builtin.slurp:
+    src: "{{ otelcol_config }}"
+  register: _otel_coord_cfg_raw
+  failed_when: false
+  check_mode: false
+  no_log: true
+  when:
+    - _otel_sqlquery_move | bool
+    - inventory_hostname == coordinator_host
+    - _otel_cfg_wait is not failed
+
+- name: Keep the coordinator SQL receiver definition (without datasource)
+  ansible.builtin.set_fact:
+    _otel_coord_sql_def: >-
+      {{ (_rcvs | dict2items | selectattr('key', 'match', '^sql_?query/whpg$') | map(attribute='value') | first | default({}, true))
+         | dict2items | rejectattr('key', 'equalto', 'datasource') | items2dict }}
+  vars:
+    _cfg: "{{ (_otel_coord_cfg_raw.content | b64decode | from_yaml) if (_otel_coord_cfg_raw.content is defined) else {} }}"
+    _rcvs: "{{ (_cfg | default({}, true)).receivers | default({}, true) }}"
+  no_log: true
+  when: _otel_coord_cfg_raw is not skipped
 
 - name: Tune otelcol configuration
   when: _otel_cfg_wait is not failed
@@ -68,7 +92,7 @@
       ansible.builtin.include_tasks:
         file: otelcol-local-config.yml
         apply:
-          tags: [tune]
+          tags: [tune, upgrade]
       vars:
         _otel_prestage: false
 
@@ -91,15 +115,15 @@
           {%- set c = (_otel_merged_raw.stdout | default('') | from_yaml) if (_otel_merged_raw.rc | default(1)) == 0 else {} -%}
           {%- set b = ((c.processors | default({})).batch | default({})) -%}
           {%- set f = ((c.receivers | default({})).file_log | default({})) -%}
-          {%- set q = (c.receivers | default({}))['sqlquery/whpg'] | default({}) -%}
+          {%- set q = (c.receivers | default({}))[_otel_sql_id] | default({}) -%}
           {%- set out = [inventory_hostname ~ ' (' ~ whpg_role ~ ', sqlquery=' ~ _otel_sqlquery_mode ~ ', changed=' ~ ((_otel_local is changed) or (_otel_options is changed)) ~ ')',
                          'batch: send_batch_size=' ~ b.send_batch_size | default('?') ~ ' send_batch_max_size=' ~ b.send_batch_max_size | default('?') ~ ' timeout=' ~ b.timeout | default('?'),
                          'file_log: start_at=' ~ f.start_at | default('?') ~ ' poll_interval=' ~ f.poll_interval | default('?'),
                          'metrics receivers: ' ~ (((c.service | default({})).pipelines | default({})).metrics | default({})).receivers | default('?')] -%}
           {%- if q -%}
-          {%- set used = 'sqlquery/whpg' in ((((c.service | default({})).pipelines | default({})).metrics | default({})).receivers | default([])) -%}
-          {%- set _ = out.append('sqlquery/whpg: ' ~ (q.datasource | default('') | regex_search('host=\\S+')) ~ ' interval=' ~ q.collection_interval | default('?')
-                                 ~ ('' if used else '  (정의만 있고 metrics 파이프라인에서 제외 = 수집 안 함)')) -%}
+          {%- set used = _otel_sql_id in ((((c.service | default({})).pipelines | default({})).metrics | default({})).receivers | default([])) -%}
+          {%- set _ = out.append(_otel_sql_id ~ ': ' ~ ((q.datasource | default('') | regex_search('host=[^ ]+')) or 'datasource=(print-config 에서 가려짐)') ~ ' interval=' ~ q.collection_interval | default('?')
+                                 ~ ' timeout=' ~ q.timeout | default('-') ~ ('' if used else '  (정의만 있고 metrics 파이프라인에서 제외 = 수집 안 함)')) -%}
           {%- endif -%}
           {{ out if c else [inventory_hostname ~ ': print-config 실패 (rc=' ~ (_otel_merged_raw.rc | default('?')) ~ ')'] }}
 
@@ -139,3 +163,15 @@
         name: edb-otelcol
         enabled: true
         state: started
+
+    # 설정 오류(예: 이름이 바뀐 component)로 otelcol 이 재시작을 반복하면 health_check 가 응답하지 않는다
+    - name: Check that otelcol is healthy
+      ansible.builtin.uri:
+        url: "{{ otelcol_health_check_url }}"
+        status_code: 200
+      register: _otel_health
+      until: _otel_health.status | default(0) == 200
+      retries: "{{ otelcol_health_check_retries }}"
+      delay: 5
+      check_mode: false
+      when: not ansible_check_mode
