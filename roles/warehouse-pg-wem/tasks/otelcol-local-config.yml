@@ -1,8 +1,41 @@
----
 # otelcol override 파일(config_local.yaml)과 edb-otelcol.conf 적용 (07-host-agent, 08-otelcol-tune 에서 호출)
 #   _otel_prestage=true : acp-host-agent 시작 전. WEM 의 config.yaml 이 아직 없으므로 validate 하지 않고,
 #                         sqlquery 추가(add)는 쿼리 파일이 없어 08 단계로 미룬다
 #   _otel_prestage=false: WEM 이 config.yaml 을 배포한 뒤. config.yaml 과 병합한 결과를 validate 한 뒤에만 파일을 바꾼다
+#
+# component 이름은 고정하지 않는다. otelcol 0.166(Host Agent 1.3.0)부터 sqlquery 가 sql_query 로 바뀌었다
+# (0.166 은 sqlquery 를 deprecated 별칭으로만 받는다). 설치된 otelcol 이 아는 이름을 쓰고,
+# metrics 파이프라인의 receiver 목록은 WEM 이 배포한 config.yaml 의 목록에서 sql receiver 만 빼거나 더한다.
+
+# 설치된 otelcol 이 sql_query 를 알면 sql_query, 아니면 sqlquery (0.158 이하)
+- name: Check SQL query receiver type of the installed otelcol
+  ansible.builtin.shell:
+    cmd: "{{ otelcol_bin }} components 2>/dev/null | grep -qE '^\\s*- name: sql_query\\s*$' && echo sql_query || echo sqlquery"
+    executable: /bin/bash
+  register: _otel_sql_type
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+# WEM 이 배포한 config.yaml (비밀번호가 있으므로 no_log). 파싱은 controller 에서 한다
+- name: Read otelcol config deployed by WEM
+  ansible.builtin.slurp:
+    src: "{{ otelcol_config }}"
+  register: _otel_wem_cfg_raw
+  failed_when: false
+  check_mode: false
+  no_log: true
+
+- name: Decide SQL receiver id and metrics receivers
+  ansible.builtin.set_fact:
+    _otel_sql_id: "{{ (_otel_sql_type.stdout | default('') | trim or 'sql_query') ~ '/whpg' }}"
+    # prestage 때의 config.yaml 은 RPM 기본 파일이므로 쓰지 않는다 (08 에서 WEM 이 배포한 파일로 다시 만든다)
+    _otel_wem_metrics_receivers: "{{ _rcv if (_rcv | length > 0 and not (_otel_prestage | bool)) else ['host_metrics'] }}"
+  vars:
+    _cfg: "{{ (_otel_wem_cfg_raw.content | b64decode | from_yaml) if (_otel_wem_cfg_raw.content is defined) else {} }}"
+    _rcv: "{{ ((((_cfg | default({}, true)).service | default({})).pipelines | default({})).metrics | default({})).receivers | default([]) }}"
+  no_log: true
+
 - name: Write otelcol override file (config_local.yaml)
   ansible.builtin.template:
     src: otelcol_config_local.yaml.j2
@@ -16,6 +49,10 @@
     _otel_sqlquery_effective: >-
       {{ 'keep' if (_otel_sqlquery_mode == 'add' and ((_otel_prestage | bool) or (_otel_queries is not defined) or (_otel_queries is skipped)))
          else _otel_sqlquery_mode }}
+    # WEM 의 metrics receiver 목록에서 sql receiver(이름과 관계없이 sqlquery/whpg, sql_query/whpg)를 뺀 것
+    _otel_metrics_base: "{{ _otel_wem_metrics_receivers | reject('match', '^sql_?query/whpg$') | list }}"
+    # coordinator 의 sql receiver 정의 (08 에서 읽음). collection_interval / timeout 등 WEM 설정값을 따른다
+    _otel_coord_sql: "{{ hostvars[coordinator_host]['_otel_coord_sql_def'] | default({}) }}"
   register: _otel_local
   no_log: true
 

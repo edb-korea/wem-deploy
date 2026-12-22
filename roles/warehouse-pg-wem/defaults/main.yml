@@ -167,16 +167,16 @@ clickhouse_packages:
 # ----------------------------------------------------------------------------
 # WEM 1.4 설치  [06-wem]
 # ----------------------------------------------------------------------------
-# WEM 패키지 (버전 고정)
-wem14_package: "whpg-enterprise-manager-1.4.0"
+# WEM 패키지 (버전 고정, 변수 이름은 호환을 위해 그대로 둔다)
+wem14_package: "whpg-enterprise-manager-1.7.0"
 # WEM 설정 파일 경로. 비워 두면 wem 서비스(systemd unit)의 EnvironmentFile 에서 찾는다
 #   WEM 1.4: /etc/wem/wem.conf, WEM 1.6 이상: /etc/edb/wem/wem.conf (1.6 rpm 이 옛 파일을 wem.conf.rpmsave 로 옮긴다)
 #   unit 이 아직 없으면(--check 에서 설치 전) wem_config_file_default 를 쓴다
 wem_config_file: ""
-wem_config_file_default: "/etc/wem/wem.conf"
+wem_config_file_default: "/etc/edb/wem/wem.conf"
 # wem.conf 의 그룹 (WEM 서비스가 읽을 수 있어야 함). 비워 두면 wem 서비스의 Group (1.6: wem), 없으면 wem_unix_group_default
 wem_unix_group: ""
-wem_unix_group_default: "gpadmin"
+wem_unix_group_default: "wem"
 
 # 웹 포털을 HTTPS 로 제공하지 않으므로 쿠키 허용 (HTTP 테스트 환경 전용).
 # 공식 설정 참조에 웹 포털 HTTPS 파라미터가 없어 HTTPS 는 구성하지 않는다.
@@ -223,9 +223,19 @@ wem_upgrade_packages_wem_host:
   - whpg-enterprise-manager
   - edb-clickhouse-server
   - edb-clickhouse-client
+# Host Agent 와 otelcol 은 함께 올린다 (Host Agent 1.3.0 은 otelcol 0.166.0 이상이 필요)
 wem_upgrade_packages_all_hosts:
   - edb-acp-host-agent
   - edb-otelcol
+# 업그레이드할 때 쓰지 않을 repo (dnf --disablerepo). priority 가 높은 로컬 repo 에 옛 버전 / RC 가 있으면
+#   dnf 가 다른 repo 의 새 버전을 무시한다 (예: ["whpg-local"])
+wem_upgrade_disablerepo: []
+# 버전 고정 (패키지 이름: VERSION-RELEASE). 지정한 패키지는 repo 최신 대신 이 버전으로 올린다.
+#   staging repo 의 RC 빌드(예: 0.166.0-1edb1_rc1)는 rpm 버전 비교에서 GA(0.166.0-1edb1)보다 높게 잡히므로 GA 를 쓰려면 고정한다
+#   예: { edb-otelcol: "0.166.0-1edb1.el9", whpg-enterprise-manager: "1.7.0-1.el9" }
+wem_upgrade_package_versions: {}
+# 업그레이드 뒤 acp-host-agent 가 otelcol 설정(config.yaml)을 다시 렌더링할 때까지 기다리는 최대 시간(초)
+wem_upgrade_config_render_wait_seconds: 180
 
 
 # ----------------------------------------------------------------------------
@@ -259,8 +269,14 @@ otelcol_filelog_poll_interval: "1s"
 otelcol_whpg_queries_file: "/etc/edb/otelcol/whpg_db_metrics.yaml"
 # 접속 주소: wem_use_vip=true 면 VIP, 아니면 coordinator 실 IP
 otelcol_sqlquery_host: "{{ vip_addr if (wem_use_vip | bool) else coordinator_ip }}"
-otelcol_sqlquery_collection_interval: "30s"
+# 비워 두면(기본) coordinator 의 config.yaml 에 있는 값(WEM 1.7: Management > Settings > Database Metrics Interval)을 따른다.
+#   값을 지정하면 그 값으로 고정. coordinator 값도 없으면 otelcol_sqlquery_collection_interval_default
+otelcol_sqlquery_collection_interval: ""
+otelcol_sqlquery_collection_interval_default: "30s"
 otelcol_sqlquery_sslmode: "prefer"
+# otelcol 의 health_check extension 주소 (08 단계 끝에서 otelcol 이 정상 기동했는지 확인)
+otelcol_health_check_url: "http://127.0.0.1:13133/"
+otelcol_health_check_retries: 12
 
 
 # ----------------------------------------------------------------------------
@@ -274,8 +290,23 @@ wem_live_query_plan_min_version: "1.6"
 live_query_plan_package: "edb-whpg7-live-query-plan"
 # extension 이름이자 shared_preload_libraries 에 넣는 라이브러리 이름
 live_query_plan_extension: "whpg_live_query_plan"
-# CREATE EXTENSION 할 데이터베이스 (없는 DB 가 있으면 실패)
-wem_live_query_plan_databases: ["{{ wem_whpg_database }}"]
+# extension 1.1.0 의 sampler 가 실행되는 DB (whpg_live_query_plan.sample_database, 재시작 필요).
+#   이 DB 에도 extension 이 있어야 기록에 세그먼트별 값이 들어간다
+live_query_plan_sample_database: "postgres"
+# CREATE EXTENSION 할 데이터베이스 (없는 DB 가 있으면 실패). 이미 있으면 rpm 의 버전으로 ALTER EXTENSION ... UPDATE
+wem_live_query_plan_databases: "{{ [wem_whpg_database, live_query_plan_sample_database] | select | unique | list }}"
+# true: -t upgrade 에서 live_query_plan_package 도 repo 최신 버전으로 올린다 (올라가면 WHPG 재시작 필요)
+wem_live_query_plan_upgrade: true
+
+# Plan History (WEM 1.7 이상, extension 1.1.0 이상, Host Agent 1.3.0 이상)
+#   true: extension 이 실행 시간이 live_query_plan_export_min_duration(ms) 이상인 문장을
+#         coordinator / standby 의 로컬 otelcol(otlp/whpg-lqp, 127.0.0.1:4319)로 보내도록 GUC 를 설정한다
+#   WEM 의 Plan History 설정도 켜져 있어야 저장된다. otlp_endpoint 를 처음 켤 때는 WHPG 재시작이 필요하다
+#   false: GUC 를 건드리지 않는다 (이미 설정된 값은 그대로 둔다)
+wem_plan_history: true
+wem_plan_history_min_version: "1.7"
+live_query_plan_otlp_endpoint: "http://127.0.0.1:4319"
+live_query_plan_export_min_duration: 10000
 # 재시작 방식 (gpstop -ar -M <값>). fast: 실행 중인 트랜잭션을 롤백하고 세션을 끊는다
 live_query_plan_restart_mode: "fast"
 

@@ -6,8 +6,13 @@
 #   1) 모든 노드에 edb-whpg7-live-query-plan rpm 설치
 #   2) coordinator 에서 gpconfig 로 shared_preload_libraries 에 whpg_live_query_plan 추가, gp_enable_query_metrics=on
 #   3) 지금 실행 중인 값에 반영되어 있지 않으면 WHPG 클러스터 재시작 (gpstop -ar, 실행 중인 세션은 끊긴다)
-#   4) wem_live_query_plan_databases 에 CREATE EXTENSION IF NOT EXISTS whpg_live_query_plan
+#   4) wem_live_query_plan_databases 에 CREATE EXTENSION (이미 있고 rpm 의 버전보다 낮으면 ALTER EXTENSION ... UPDATE)
 # 이미 반영되어 있으면 재시작하지 않는다.
+#
+# -t upgrade (wem_live_query_plan_upgrade=true): rpm 도 repo 최신으로 올린다. 올라가면 새 라이브러리를 읽도록 WHPG 를 재시작한다.
+# WEM 1.7 이상 + extension 1.1.0 이상 + wem_plan_history=true: Plan History 용 GUC 설정
+#   whpg_live_query_plan.otlp_endpoint (처음 켤 때 재시작), export_min_duration (reload), sample_database (재시작)
+# WEM 1.7 이상이면 log_rotation_age 가 24시간을 넘을 때 경고한다 (otelcol 이 48시간보다 오래된 로그 파일을 건너뜀)
 
 # ---------------------------------------------------------------------------
 # WEM 버전 확인 (WEM host)
@@ -58,12 +63,24 @@
     # -----------------------------------------------------------------------
     # 1) rpm 설치 (모든 노드). 한 노드라도 실패하면 preload 설정 전에 중단된다 (any_errors_fatal)
     # -----------------------------------------------------------------------
+    # -t upgrade 이면 latest (없으면 설치, 있으면 repo 최신으로), 아니면 present
     - name: Install live query plan package
       ansible.builtin.dnf:
-        name: "{{ live_query_plan_package }}"
-        state: present
+        name: "{{ (_upg_spec_map | default({}))[live_query_plan_package] | default(live_query_plan_package) if _lqp_upgrade else live_query_plan_package }}"
+        state: "{{ 'latest' if _lqp_upgrade else 'present' }}"
+        update_cache: "{{ _lqp_upgrade }}"
+        disablerepo: "{{ wem_upgrade_disablerepo if _lqp_upgrade else [] }}"
       timeout: "{{ DNF_TIMEOUT }}"
       register: _lqp_pkg
+      vars:
+        _lqp_upgrade: "{{ (wem_live_query_plan_upgrade | bool) and ('upgrade' in ansible_run_tags) }}"
+
+    - name: Read installed live query plan package version
+      ansible.builtin.command: rpm -q --qf '%{VERSION}' {{ live_query_plan_package }}
+      register: _lqp_rpm
+      changed_when: false
+      failed_when: false
+      check_mode: false
 
     # -----------------------------------------------------------------------
     # 2) GUC 설정 (coordinator)
@@ -112,6 +129,9 @@
               echo "spl=$(psql -d postgres -Atc 'SHOW shared_preload_libraries')"
               echo "qm=$(psql -d postgres -Atc 'SHOW gp_enable_query_metrics')"
               gpconfig -s shared_preload_libraries | grep -q 'Values on all segments are consistent' && echo "spl_consistent=yes" || echo "spl_consistent=no"
+              echo "lra=$(psql -d postgres -Atc "SELECT setting || ' ' || coalesce(unit, '') FROM pg_settings WHERE name = 'log_rotation_age'")"
+              # 지금 로드된 라이브러리가 정의한 GUC (없으면 라이브러리가 로드되지 않았거나 옛 버전)
+              psql -d postgres -Atc "SELECT 'guc ' || name || '=' || setting FROM pg_settings WHERE name LIKE '{{ live_query_plan_extension }}.%'"
             executable: /bin/bash
           register: _lqp_guc
           changed_when: false
@@ -123,7 +143,37 @@
             _lqp_spl_new: "{{ (_spl_list + ([live_query_plan_extension] if live_query_plan_extension not in _spl_list else [])) | join(',') }}"
             _lqp_spl_missing: "{{ live_query_plan_extension not in _spl_list }}"
             _lqp_qm_off: "{{ _qm != 'on' }}"
+            _lqp_gucs: "{{ _gucs }}"
+            # rpm 은 1.1 이상인데 1.1 에서 생긴 GUC 가 없으면 옛 라이브러리가 로드되어 있는 것 (재시작 필요)
+            _lqp_old_lib: >-
+              {{ (live_query_plan_extension in _spl_list) and (_rpm_ver is version('1.1', '>='))
+                 and ((live_query_plan_extension ~ '.node_details') not in _gucs) }}
+            _lqp_pkg_changed: "{{ ansible_play_hosts | map('extract', hostvars, '_lqp_pkg') | select('changed') | list | length > 0 }}"
+            _lqp_lra_hours: >-
+              {{ ((_lra[0] | int) * {'min': 1 / 60, 's': 1 / 3600, 'h': 1, 'd': 24}.get(_lra[1] | default('min'), 1 / 60)) | round(1) }}
+            # Plan History GUC: [이름, 원하는 값, 켜거나 바꿀 때 재시작이 필요한지]
+            _lqp_ph_changes: >-
+              {%- set out = [] -%}
+              {%- if _lqp_ph -%}
+              {%- set want = [['otlp_endpoint', live_query_plan_otlp_endpoint | string, (_gucs.get(live_query_plan_extension ~ '.otlp_endpoint', '') | length) == 0],
+                              ['export_min_duration', live_query_plan_export_min_duration | string, false],
+                              ['sample_database', live_query_plan_sample_database | string, true]] -%}
+              {%- for w in want -%}
+              {%- set cur = _gucs.get(live_query_plan_extension ~ '.' ~ w[0]) -%}
+              {%- if cur is none or cur != w[1] -%}
+              {%- set _ = out.append({'name': live_query_plan_extension ~ '.' ~ w[0], 'cur': cur, 'value': w[1],
+                                      'restart': w[2] or cur is none, 'quote': w[0] != 'export_min_duration'}) -%}
+              {%- endif -%}
+              {%- endfor -%}
+              {%- endif -%}
+              {{ out }}
           vars:
+            _rpm_ver: "{{ (_lqp_rpm.stdout | default('') | trim | regex_search('^[0-9][0-9.]*')) or '0' }}"
+            _gucs: "{{ dict(_lqp_guc.stdout_lines | select('match', '^guc ') | map('regex_replace', '^guc ([^=]+)=(.*)$', '\\1\x01\\2') | map('split', '\x01') | list) }}"
+            _lra: "{{ (_lqp_guc.stdout | regex_findall('(?m)^lra=(.*)$') | first | default('1440 min') | trim).split(' ') }}"
+            _lqp_ph: >-
+              {{ (wem_plan_history | bool) and (_rpm_ver is version('1.1', '>='))
+                 and ((hostvars[wem_host]['_lqp_wem_ver'] | default('0')) is version(wem_plan_history_min_version, '>=')) }}
             _spl: "{{ _lqp_guc.stdout | regex_findall('(?m)^spl=(.*)$') | first | default('') | trim }}"
             _spl_list: "{{ _spl.split(',') | map('trim') | select | list }}"
             _qm: "{{ _lqp_guc.stdout | regex_findall('(?m)^qm=(.*)$') | first | default('') | trim }}"
@@ -164,16 +214,57 @@
           when: _lqp_qm_off | bool
           changed_when: true
 
+        # Plan History (WEM 1.7 이상). 라이브러리가 아직 로드되지 않았을 수 있으므로 --skipvalidation
+        - name: Configure Plan History settings
+          ansible.builtin.command:
+            argv:
+              - bash
+              - -c
+              - |
+                cd /tmp
+                source /usr/local/greenplum-db/greenplum_path.sh
+                export COORDINATOR_DATA_DIRECTORY={{ whpg_coordinator_data_directory }}
+                gpconfig --skipvalidation -c "$1" -v "$2"
+              - gpconfig
+              - "{{ item.name }}"
+              - "{{ (\"'\" ~ item.value ~ \"'\") if item.quote else item.value }}"
+          loop: "{{ _lqp_ph_changes }}"
+          loop_control:
+            label: "{{ item.name }}: {{ item.cur if item.cur is not none else '(없음)' }} -> {{ item.value }}"
+          changed_when: true
+
+        - name: Decide WHPG restart for live query plan
+          ansible.builtin.set_fact:
+            _lqp_restart: >-
+              {{ (_lqp_spl_missing | bool) or (_lqp_qm_off | bool) or (_lqp_pkg_changed | bool) or (_lqp_old_lib | bool)
+                 or (_lqp_ph_changes | selectattr('restart') | list | length > 0) }}
+
         # -------------------------------------------------------------------
         # 3) 재시작 (실행 중인 값에 아직 반영되지 않았을 때만)
         # -------------------------------------------------------------------
         - name: Show WHPG restart for live query plan
           ansible.builtin.debug:
-            msg:
-              - "{{ 'WHPG 클러스터를 재시작합니다' if not ansible_check_mode else '--check: WHPG 클러스터 재시작 예정 (실제로 하지 않음)' }} (gpstop -ar -M {{ live_query_plan_restart_mode }})"
-              - "shared_preload_libraries: {{ _lqp_spl_cur }} -> {{ _lqp_spl_new }}"
-              - "gp_enable_query_metrics: {{ 'off -> on' if (_lqp_qm_off | bool) else 'on' }}"
-          when: (_lqp_spl_missing | bool) or (_lqp_qm_off | bool)
+            msg: >-
+              {{ ['WHPG 클러스터를 재시작합니다' if not ansible_check_mode else '--check: WHPG 클러스터 재시작 예정 (실제로 하지 않음)'
+                  ~ ' (gpstop -ar -M ' ~ live_query_plan_restart_mode ~ ')',
+                  'shared_preload_libraries: ' ~ _lqp_spl_cur ~ ' -> ' ~ _lqp_spl_new,
+                  'gp_enable_query_metrics: ' ~ ('off -> on' if (_lqp_qm_off | bool) else 'on')]
+                 + (['live query plan rpm 변경 (새 라이브러리 로드)'] if (_lqp_pkg_changed | bool) or (_lqp_old_lib | bool) else [])
+                 + (_lqp_ph_changes | selectattr('restart') | map(attribute='name') | map('regex_replace', '$', ' (재시작 필요)') | list) }}
+          when: _lqp_restart | bool
+
+        - name: Reload WHPG settings for Plan History (재시작이 필요 없을 때)
+          ansible.builtin.shell:
+            cmd: |
+              cd /tmp
+              source /usr/local/greenplum-db/greenplum_path.sh
+              export COORDINATOR_DATA_DIRECTORY={{ whpg_coordinator_data_directory }}
+              gpstop -u
+            executable: /bin/bash
+          when:
+            - not (_lqp_restart | bool)
+            - _lqp_ph_changes | length > 0
+          changed_when: true
 
         - name: Restart WHPG cluster for live query plan
           ansible.builtin.shell:
@@ -183,7 +274,20 @@
               export COORDINATOR_DATA_DIRECTORY={{ whpg_coordinator_data_directory }}
               gpstop -a -r -M {{ live_query_plan_restart_mode }}
             executable: /bin/bash
-          when: (_lqp_spl_missing | bool) or (_lqp_qm_off | bool)
+          when: _lqp_restart | bool
+
+        # WEM 상태 DB 가 WHPG 에 있으면(wem_state_install=false) WHPG 재시작 중에 wem 이 종료되고 systemd 가 다시 띄운다.
+        #   다시 올라올 때까지 기다린다
+        - name: Wait for WEM after WHPG restart
+          ansible.builtin.wait_for:
+            host: "{{ wem_host_ip }}"
+            port: "{{ wem_port }}"
+            delay: 15
+            timeout: 180
+          when:
+            - _lqp_restart | bool
+            - not (wem_state_install | bool)
+            - not ansible_check_mode
           changed_when: true
 
         # -------------------------------------------------------------------
@@ -198,15 +302,20 @@
                 if [ "$(psql -d postgres -Atc "SELECT 1 FROM pg_database WHERE datname = '$db'")" != "1" ]; then
                   echo "NODB $db"; continue
                 fi
-                if [ "$(psql -d "$db" -Atc "SELECT 1 FROM pg_extension WHERE extname = '{{ live_query_plan_extension }}'")" = "1" ]; then
-                  echo "EXISTS $db"
+                cur=$(psql -d "$db" -Atc "SELECT extversion FROM pg_extension WHERE extname = '{{ live_query_plan_extension }}'")
+                def=$(psql -d "$db" -Atc "SELECT default_version FROM pg_available_extensions WHERE name = '{{ live_query_plan_extension }}'")
+                if [ -z "$cur" ]; then
+                  psql -d "$db" -v ON_ERROR_STOP=1 -qc 'CREATE EXTENSION IF NOT EXISTS {{ live_query_plan_extension }}' && echo "CREATED $db $def"
+                elif [ -n "$def" ] && [ "$cur" != "$def" ]; then
+                  # 1.1 은 live plan 함수와 whpg_live_query_plan_view 를 다시 만든다. 이것에 의존하는 view 가 있으면 실패한다
+                  psql -d "$db" -v ON_ERROR_STOP=1 -qc 'ALTER EXTENSION {{ live_query_plan_extension }} UPDATE' && echo "UPDATED $db $cur -> $def"
                 else
-                  psql -d "$db" -v ON_ERROR_STOP=1 -qc 'CREATE EXTENSION IF NOT EXISTS {{ live_query_plan_extension }}' && echo "CREATED $db"
+                  echo "EXISTS $db $cur"
                 fi
               done
             executable: /bin/bash
           register: _lqp_ext
-          changed_when: "'CREATED' in (_lqp_ext.stdout | default(''))"
+          changed_when: "'CREATED' in (_lqp_ext.stdout | default('')) or 'UPDATED' in (_lqp_ext.stdout | default(''))"
           failed_when: (_lqp_ext.rc | default(0)) != 0 or 'NODB' in (_lqp_ext.stdout | default(''))
 
         - name: Check live query plan settings
@@ -216,6 +325,7 @@
               source /usr/local/greenplum-db/greenplum_path.sh
               echo "shared_preload_libraries = $(psql -d postgres -Atc 'SHOW shared_preload_libraries')"
               echo "gp_enable_query_metrics = $(psql -d postgres -Atc 'SHOW gp_enable_query_metrics')"
+              psql -d postgres -Atc "SELECT name || ' = ' || setting FROM pg_settings WHERE name IN ('{{ live_query_plan_extension }}.otlp_endpoint', '{{ live_query_plan_extension }}.export_min_duration', '{{ live_query_plan_extension }}.sample_database', '{{ live_query_plan_extension }}.node_details') ORDER BY 1"
               for db in {{ wem_live_query_plan_databases | map('quote') | join(' ') }}; do
                 echo "$db: $(psql -d "$db" -Atc "SELECT extname || ' ' || extversion FROM pg_extension WHERE extname = '{{ live_query_plan_extension }}'")"
               done
@@ -228,3 +338,14 @@
           ansible.builtin.debug:
             msg: "{{ _lqp_after.stdout_lines }}"
           when: not ansible_check_mode
+
+        # WEM 1.7: otelcol 이 기본으로 48시간보다 오래된 로그 파일을 건너뛴다 (Skip Log Files Older Than)
+        - name: Warn about log_rotation_age for WEM 1.7
+          ansible.builtin.debug:
+            msg: >-
+              log_rotation_age 가 {{ _lqp_lra_hours }}시간입니다. WEM 1.7 의 otelcol 은 기본으로 48시간보다 오래된 로그 파일을 건너뛰므로
+              WEM UI 의 Management > Settings > Runtime Settings > OpenTelemetry Collector > Skip Log Files Older Than 을
+              {{ ((_lqp_lra_hours | float) * 2) | round(0, 'ceil') | int }}h 이상으로 바꾸세요.
+          when:
+            - (hostvars[wem_host]['_lqp_wem_ver'] | default('0')) is version('1.7', '>=')
+            - (_lqp_lra_hours | float) > 24
